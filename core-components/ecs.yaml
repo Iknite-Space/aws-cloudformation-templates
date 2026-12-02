@@ -87,12 +87,34 @@ Parameters:
     Description: |
       Optional Elastic IP allocation id. When set, each instance associates this address at boot
       (intended for single node clusters that serve traffic directly, without a load balancer).
+      The instances must be in subnets whose IPv4 default route is the internet gateway: for production grade
+      VPCs (private subnets route through NAT) also set PublicSubnetIds.
+    Type: String
+    Default: ""
+  PublicSubnetIds:
+    Description: |
+      Optional comma separated public subnet ids (default route to the internet gateway). Only used together with
+      ElasticIpAllocationId: the instances are then launched here instead of PrivateSubnetIds.
+      Required with ElasticIpAllocationId when IsDevelopmentGrade is "false".
     Type: String
     Default: ""
   LatestECSOptimizedAMI:
     Description: AMI ID
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: "/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id"
+
+Rules:
+  # An Elastic IP on an instance in a NAT-routed subnet is not reachable from the internet
+  # (replies leave through the NAT gateway). Development grade private subnets route to the internet gateway.
+  ElasticIpNeedsInternetRoutedSubnets:
+    RuleCondition: !Not [!Equals [!Ref ElasticIpAllocationId, ""]]
+    Assertions:
+      - Assert: !Or
+          - !Equals [!Ref IsDevelopmentGrade, "true"]
+          - !Not [!Equals [!Ref PublicSubnetIds, ""]]
+        AssertDescription: >-
+          ElasticIpAllocationId requires PublicSubnetIds when IsDevelopmentGrade is "false",
+          because production grade private subnets route through NAT and the Elastic IP would be unreachable.
 
 Conditions:
   # These conditions determine whether resources should be created based on the environment type.
@@ -103,6 +125,9 @@ Conditions:
   IsProductionGrade: !Not [!Equals [!Ref IsDevelopmentGrade, "true"]]
   HasCpuCredits: !Not [!Equals [!Ref CpuCredits, ""]]
   HasElasticIp: !Not [!Equals [!Ref ElasticIpAllocationId, ""]]
+  UsePublicSubnets: !And
+    - !Condition HasElasticIp
+    - !Not [!Equals [!Ref PublicSubnetIds, ""]]
 
 
 Resources:
@@ -221,7 +246,10 @@ Resources:
   ECSAutoScalingGroup:
     Type: "AWS::AutoScaling::AutoScalingGroup"
     Properties:
-      VPCZoneIdentifier: !Ref PrivateSubnetIds
+      VPCZoneIdentifier: !If
+        - UsePublicSubnets
+        - !Split [",", !Ref PublicSubnetIds]
+        - !Ref PrivateSubnetIds
       LaunchTemplate:
         LaunchTemplateId: !Ref ContainerInstances
         Version: !GetAtt ContainerInstances.LatestVersionNumber
