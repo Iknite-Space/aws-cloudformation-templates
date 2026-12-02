@@ -71,11 +71,25 @@ Parameters:
   EngineVersion:
     Type: String
     Default: "16.4"
+
+  PubliclyAccessible:
+    Description: |
+      Whether the instance gets a public IP. "default" follows IsDevelopmentGrade (public for development grade).
+      Note: for development grade stacks the database init lambda runs outside the VPC and reaches the database
+      over the internet, so with "false" the custom resource cannot create new service databases.
+    Type: String
+    Default: "default"
+    AllowedValues: ["default", "true", "false"]
   
 Conditions:
   IsDevelopmentGrade: !Equals [!Ref IsDevelopmentGrade, "true"]
   IsDBInstanceSnapshotArnEmpty: !Equals [!Ref DBInstanceSnapshotArn, ""]
   IsStorageEncryptedDefault: !Equals [!Ref StorageEncrypted, "default"]
+  IsPubliclyAccessible: !Or
+    - !Equals [!Ref PubliclyAccessible, "true"]
+    - !And
+      - !Equals [!Ref PubliclyAccessible, "default"]
+      - !Condition IsDevelopmentGrade
 
 
 Resources:
@@ -124,7 +138,7 @@ Resources:
 
   DevelopmentInboudRule:
     Type: AWS::EC2::SecurityGroupIngress
-    Condition: IsDevelopmentGrade
+    Condition: IsPubliclyAccessible
     Properties:
       CidrIp: "0.0.0.0/0"
       FromPort: 5432
@@ -150,7 +164,7 @@ Resources:
       - DatabaseMasterCredential
     Properties:
       DBName: !If [IsDBInstanceSnapshotArnEmpty, !Ref DBName, ""]
-      PubliclyAccessible: !If [IsDevelopmentGrade, true, false]
+      PubliclyAccessible: !If [IsPubliclyAccessible, true, false]
       StorageEncrypted: !If [IsStorageEncryptedDefault, !Ref AWS::NoValue, !Ref StorageEncrypted ]
       MasterUsername: !Join ["",["{{resolve:secretsmanager:",!Ref DatabaseMasterCredential,":SecretString:username}}"]]
       MasterUserPassword: !Join ["",["{{resolve:secretsmanager:",!Ref DatabaseMasterCredential,":SecretString:password}}"]]

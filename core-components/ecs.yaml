@@ -37,6 +37,11 @@ Parameters:
     Default: t2.micro
     AllowedValues:
       [ t3.micro,
+        t3.small,
+        t3.medium,
+        t3a.micro,
+        t3a.small,
+        t3a.medium,
         t2.micro,
         t2.small,
         t2.medium,
@@ -71,10 +76,45 @@ Parameters:
         i2.8xlarge,
       ]
     ConstraintDescription: Please choose a valid instance type.
+  CpuCredits:
+    Description: |
+      Optional CPU credit mode for burstable (t2/t3/t3a) instances: "standard" or "unlimited".
+      Leave empty to keep the AWS default (unlimited for t3/t3a, which bills extra when the baseline is exceeded).
+    Type: String
+    Default: ""
+    AllowedValues: ["", "standard", "unlimited"]
+  ElasticIpAllocationId:
+    Description: |
+      Optional Elastic IP allocation id. When set, each instance associates this address at boot
+      (intended for single node clusters that serve traffic directly, without a load balancer).
+      The instances must be in subnets whose IPv4 default route is the internet gateway: for production grade
+      VPCs (private subnets route through NAT) also set PublicSubnetIds.
+    Type: String
+    Default: ""
+  PublicSubnetIds:
+    Description: |
+      Optional comma separated public subnet ids (default route to the internet gateway). Only used together with
+      ElasticIpAllocationId: the instances are then launched here instead of PrivateSubnetIds.
+      Required with ElasticIpAllocationId when IsDevelopmentGrade is "false".
+    Type: String
+    Default: ""
   LatestECSOptimizedAMI:
     Description: AMI ID
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: "/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id"
+
+Rules:
+  # An Elastic IP on an instance in a NAT-routed subnet is not reachable from the internet
+  # (replies leave through the NAT gateway). Development grade private subnets route to the internet gateway.
+  ElasticIpNeedsInternetRoutedSubnets:
+    RuleCondition: !Not [!Equals [!Ref ElasticIpAllocationId, ""]]
+    Assertions:
+      - Assert: !Or
+          - !Equals [!Ref IsDevelopmentGrade, "true"]
+          - !Not [!Equals [!Ref PublicSubnetIds, ""]]
+        AssertDescription: >-
+          ElasticIpAllocationId requires PublicSubnetIds when IsDevelopmentGrade is "false",
+          because production grade private subnets route through NAT and the Elastic IP would be unreachable.
 
 Conditions:
   # These conditions determine whether resources should be created based on the environment type.
@@ -83,6 +123,11 @@ Conditions:
   # not connected to the internet.
   IsDevelopmentGrade: !Equals [!Ref IsDevelopmentGrade, "true"]
   IsProductionGrade: !Not [!Equals [!Ref IsDevelopmentGrade, "true"]]
+  HasCpuCredits: !Not [!Equals [!Ref CpuCredits, ""]]
+  HasElasticIp: !Not [!Equals [!Ref ElasticIpAllocationId, ""]]
+  UsePublicSubnets: !And
+    - !Condition HasElasticIp
+    - !Not [!Equals [!Ref PublicSubnetIds, ""]]
 
 
 Resources:
@@ -128,6 +173,17 @@ Resources:
                   - "logs:CreateLogStream"
                   - "logs:PutLogEvents"
                 Resource: "*"
+        - !If
+          - HasElasticIp
+          - PolicyName: associate-elastic-ip
+            PolicyDocument:
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - "ec2:AssociateAddress"
+                    - "ec2:DescribeAddresses"
+                  Resource: "*"
+          - !Ref AWS::NoValue
 
   AutoscalingRole:
     Type: "AWS::IAM::Role"
@@ -190,7 +246,10 @@ Resources:
   ECSAutoScalingGroup:
     Type: "AWS::AutoScaling::AutoScalingGroup"
     Properties:
-      VPCZoneIdentifier: !Ref PrivateSubnetIds
+      VPCZoneIdentifier: !If
+        - UsePublicSubnets
+        - !Split [",", !Ref PublicSubnetIds]
+        - !Ref PrivateSubnetIds
       LaunchTemplate:
         LaunchTemplateId: !Ref ContainerInstances
         Version: !GetAtt ContainerInstances.LatestVersionNumber
@@ -213,6 +272,10 @@ Resources:
           Arn: !GetAtt EC2InstanceProfile.Arn
         ImageId: !Ref LatestECSOptimizedAMI
         InstanceType: !Ref InstanceType
+        CreditSpecification: !If
+          - HasCpuCredits
+          - CpuCredits: !Ref CpuCredits
+          - !Ref AWS::NoValue
         KeyName: !Ref SshKeyPair
         SecurityGroupIds:
           !Split [
@@ -246,6 +309,14 @@ Resources:
                 sudo swapon /swapfile
               - |
                 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+              - !If
+                - HasElasticIp
+                - !Sub |
+                  TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+                  INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+                  command -v aws >/dev/null || dnf install -y awscli-2
+                  aws ec2 associate-address --region ${AWS::Region} --allocation-id ${ElasticIpAllocationId} --instance-id "$INSTANCE_ID" --allow-reassociation
+                - ""
               - |
                 yum install -y aws-cfn-bootstrap
               - "/opt/aws/bin/cfn-signal -e $? "
