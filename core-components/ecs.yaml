@@ -37,6 +37,11 @@ Parameters:
     Default: t2.micro
     AllowedValues:
       [ t3.micro,
+        t3.small,
+        t3.medium,
+        t3a.micro,
+        t3a.small,
+        t3a.medium,
         t2.micro,
         t2.small,
         t2.medium,
@@ -71,6 +76,19 @@ Parameters:
         i2.8xlarge,
       ]
     ConstraintDescription: Please choose a valid instance type.
+  CpuCredits:
+    Description: |
+      Optional CPU credit mode for burstable (t2/t3/t3a) instances: "standard" or "unlimited".
+      Leave empty to keep the AWS default (unlimited for t3/t3a, which bills extra when the baseline is exceeded).
+    Type: String
+    Default: ""
+    AllowedValues: ["", "standard", "unlimited"]
+  ElasticIpAllocationId:
+    Description: |
+      Optional Elastic IP allocation id. When set, each instance associates this address at boot
+      (intended for single node clusters that serve traffic directly, without a load balancer).
+    Type: String
+    Default: ""
   LatestECSOptimizedAMI:
     Description: AMI ID
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
@@ -83,6 +101,8 @@ Conditions:
   # not connected to the internet.
   IsDevelopmentGrade: !Equals [!Ref IsDevelopmentGrade, "true"]
   IsProductionGrade: !Not [!Equals [!Ref IsDevelopmentGrade, "true"]]
+  HasCpuCredits: !Not [!Equals [!Ref CpuCredits, ""]]
+  HasElasticIp: !Not [!Equals [!Ref ElasticIpAllocationId, ""]]
 
 
 Resources:
@@ -128,6 +148,17 @@ Resources:
                   - "logs:CreateLogStream"
                   - "logs:PutLogEvents"
                 Resource: "*"
+        - !If
+          - HasElasticIp
+          - PolicyName: associate-elastic-ip
+            PolicyDocument:
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - "ec2:AssociateAddress"
+                    - "ec2:DescribeAddresses"
+                  Resource: "*"
+          - !Ref AWS::NoValue
 
   AutoscalingRole:
     Type: "AWS::IAM::Role"
@@ -213,6 +244,10 @@ Resources:
           Arn: !GetAtt EC2InstanceProfile.Arn
         ImageId: !Ref LatestECSOptimizedAMI
         InstanceType: !Ref InstanceType
+        CreditSpecification: !If
+          - HasCpuCredits
+          - CpuCredits: !Ref CpuCredits
+          - !Ref AWS::NoValue
         KeyName: !Ref SshKeyPair
         SecurityGroupIds:
           !Split [
@@ -246,6 +281,14 @@ Resources:
                 sudo swapon /swapfile
               - |
                 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+              - !If
+                - HasElasticIp
+                - !Sub |
+                  TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+                  INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+                  command -v aws >/dev/null || dnf install -y awscli-2
+                  aws ec2 associate-address --region ${AWS::Region} --allocation-id ${ElasticIpAllocationId} --instance-id "$INSTANCE_ID" --allow-reassociation
+                - ""
               - |
                 yum install -y aws-cfn-bootstrap
               - "/opt/aws/bin/cfn-signal -e $? "
